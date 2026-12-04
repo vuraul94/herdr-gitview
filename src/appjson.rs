@@ -299,7 +299,14 @@ struct Args {
 
 impl Args {
     fn parse(args: &[String]) -> Args {
-        const FLAGS: [&str; 5] = ["cached", "ignore-submodules", "root", "submit", "unfold"];
+        const FLAGS: [&str; 6] = [
+            "cached",
+            "ignore-submodules",
+            "multi",
+            "root",
+            "submit",
+            "unfold",
+        ];
         let mut pairs = Vec::new();
         let mut positional = Vec::new();
         let mut it = args.iter();
@@ -517,9 +524,19 @@ struct DiffOut {
 // ---- status -------------------------------------------------------------------
 
 fn status(a: &Args) -> Result<Value> {
-    let repo = a.discover()?;
+    if a.flag("multi") {
+        return multi_status(a);
+    }
+    match a.discover() {
+        Ok(repo) => status_of(a, &repo, a.value("scope") == Some("branch")),
+        // Not in a repo: the repos below it, if any, are the list.
+        Err(err) => multi_status(a).map_err(|_| err),
+    }
+}
+
+fn status_of(a: &Args, repo: &Repo, branch_scope: bool) -> Result<Value> {
     let cfg = config();
-    if a.value("scope") == Some("branch") {
+    if branch_scope {
         let branch = repo.head_branch();
         let head = repo.head_sha();
         if head.is_none() {
@@ -572,6 +589,183 @@ fn status(a: &Args) -> Result<Value> {
         ignored_dirs: &st.ignored_dirs,
         ignore_submodules: st.skipped_submodules,
     })
+}
+
+// ---- several repos in one folder -----------------------------------------------
+
+/// The folder `--repo` names, on `--on`, and the repos below it
+/// ([`crate::nested`]), for a list that isn't one repo's.
+struct Folder {
+    dir: PathBuf,
+    machine: crate::remote::Machine,
+    repos: Vec<PathBuf>,
+}
+
+impl Folder {
+    fn of(a: &Args) -> Result<Folder> {
+        let dir = PathBuf::from(a.value("repo").context("--repo")?);
+        let machine = crate::remote::Machine::parse(a.value("on"));
+        let repos = crate::nested::find(&machine, &dir)?;
+        if repos.is_empty() {
+            bail!("{} has no git repository in it or below it", dir.display());
+        }
+        Ok(Folder {
+            dir,
+            machine,
+            repos,
+        })
+    }
+
+    fn repo(&self, i: usize) -> Repo {
+        Repo {
+            root: self.dir.join(&self.repos[i]),
+            machine: self.machine.clone(),
+        }
+    }
+
+    /// `rel` + `/` + `path`: a repo's path as the combined list names it.
+    fn joined(&self, i: usize, path: &Path) -> String {
+        self.repos[i].join(path).to_string_lossy().into_owned()
+    }
+}
+
+/// `status` of a folder that holds repos: every repo's worktree status in
+/// one reply. Each file's `path` (and `orig`) is under its repo's folder;
+/// `repo` is that folder, `root` the repo's top level, which is the
+/// `--repo` of the ops on that file (with its own path, see
+/// [`Folder::joined`]). `scope` is always `worktree`: a branch has a base
+/// per repo.
+fn multi_status(a: &Args) -> Result<Value> {
+    let folder = Folder::of(a)?;
+    let results: Vec<Result<Value>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..folder.repos.len())
+            .map(|i| {
+                let repo = folder.repo(i);
+                s.spawn(move || status_of(a, &repo, false))
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|j| j.join().unwrap_or_else(|_| bail!("status panicked")))
+            .collect()
+    });
+    let mut sections: Vec<Value> = Vec::new();
+    let mut repos = Vec::new();
+    let mut ignored: Vec<String> = Vec::new();
+    let mut skipped = false;
+    let mut first_error = None;
+    for (i, result) in results.into_iter().enumerate() {
+        let mut st = match result {
+            Ok(st) => st,
+            Err(e) => {
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
+        let root = folder.repo(i).root;
+        let rel = folder.repos[i].to_string_lossy().into_owned();
+        repos.push(json!({ "path": rel, "root": root, "branch": st["branch"] }));
+        skipped |= st["ignore_submodules"] == true;
+        for dir in st["ignored_dirs"].as_array().into_iter().flatten() {
+            if let Some(d) = dir.as_str() {
+                ignored.push(folder.joined(i, Path::new(d)) + "/");
+            }
+        }
+        for mut section in st["sections"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+        {
+            let mut files = section["files"].take();
+            for file in files.as_array_mut().into_iter().flatten() {
+                for key in ["path", "orig"] {
+                    if let Some(p) = file[key].as_str() {
+                        file[key] = json!(folder.joined(i, Path::new(p)));
+                    }
+                }
+                file["repo"] = json!(rel);
+                file["root"] = json!(root);
+            }
+            let id = section["id"].clone();
+            match sections.iter_mut().find(|s| s["id"] == id) {
+                Some(have) => have["files"]
+                    .as_array_mut()
+                    .into_iter()
+                    .for_each(|f| f.extend(files.as_array().cloned().unwrap_or_default())),
+                None => {
+                    section["files"] = files;
+                    sections.push(section);
+                }
+            }
+        }
+    }
+    if repos.is_empty() {
+        return Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no repositories")));
+    }
+    let rank = |s: &Value| match s["id"].as_str() {
+        Some("conflicts") => 0,
+        Some("staged") => 1,
+        _ => 2,
+    };
+    sections.sort_by_key(rank);
+    ignored.truncate(200);
+    let n = repos.len();
+    Ok(json!({
+        "root": folder.dir,
+        "multi": true,
+        "repos": repos,
+        "branch": format!("{n} repositor{}", if n == 1 { "y" } else { "ies" }),
+        "head": null,
+        "scope": "worktree",
+        "sections": sections,
+        "editor": config().editor,
+        "ignored_dirs": ignored,
+        "ignore_submodules": skipped,
+    }))
+}
+
+/// The repos an op's PATHs belong to, each with its own paths: one repo
+/// with them as given, or with `--multi`, the repos of the folder the
+/// paths of its list are under (a folder over several repos covers all of
+/// them).
+fn route(a: &Args, raws: &[String]) -> Result<Vec<(Repo, Vec<String>)>> {
+    if !a.flag("multi") {
+        return Ok(vec![(a.repo()?, raws.to_vec())]);
+    }
+    let folder = Folder::of(a)?;
+    let mut groups: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut put = |i: usize, path: &str| match groups.iter_mut().find(|g| g.0 == i) {
+        Some(g) => g.1.push(path.to_string()),
+        None => groups.push((i, vec![path.to_string()])),
+    };
+    for raw in raws {
+        if let Some((i, inside)) = crate::nested::locate(&folder.repos, raw) {
+            // The folder's own row (`api/`) is all of that repo.
+            let whole = inside.is_empty();
+            let keep_slash = raw.ends_with('/') && !whole;
+            put(
+                i,
+                &if whole {
+                    ".".to_string()
+                } else if keep_slash {
+                    format!("{inside}/")
+                } else {
+                    inside.to_string()
+                },
+            );
+            continue;
+        }
+        let under = crate::nested::below(&folder.repos, raw);
+        if under.is_empty() {
+            bail!("{raw} is in none of the repositories");
+        }
+        for i in under {
+            put(i, ".");
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(i, paths)| (folder.repo(i), paths))
+        .collect())
 }
 
 fn letter(kind: ChangeKind) -> &'static str {
@@ -782,12 +976,19 @@ enum IndexOp {
 /// (default: "changes" for stage, "staged changes" for unstage), as `s`/`u`
 /// on a folder row of that section in the TUI.
 fn change_index(a: &Args, op: IndexOp) -> Result<Value> {
-    let repo = a.repo()?;
     let raws = a.paths()?;
     let section = a.section()?.unwrap_or(match op {
         IndexOp::Stage => Section::Changes,
         IndexOp::Unstage => Section::Staged,
     });
+    let mut count = 0;
+    for (repo, raws) in route(a, raws)? {
+        count += index_in(&repo, &raws, op, section)?;
+    }
+    reply(Done { ok: true, count })
+}
+
+fn index_in(repo: &Repo, raws: &[String], op: IndexOp, section: Section) -> Result<usize> {
     let cfg = config();
     let entries = repo.status_entries(cfg.show_untracked)?;
     let mut others: Vec<PathBuf> = Vec::new();
@@ -812,10 +1013,7 @@ fn change_index(a: &Args, op: IndexOp) -> Result<Value> {
             IndexOp::Unstage => repo.unstage_many(&paths)?,
         }
     }
-    reply(Done {
-        ok: true,
-        count: paths.len(),
-    })
+    Ok(paths.len())
 }
 
 /// Throw away the named files' changes, stopping at the first that fails.
@@ -823,9 +1021,16 @@ fn change_index(a: &Args, op: IndexOp) -> Result<Value> {
 /// a folder covers both sections. `--section changes`: only what that row
 /// shows, so a partly staged file keeps its staged part.
 fn discard(a: &Args) -> Result<Value> {
-    let repo = a.repo()?;
     let raws = a.paths()?;
     let section = a.section()?;
+    let mut count = 0;
+    for (repo, raws) in route(a, raws)? {
+        count += discard_in(&repo, &raws, section)?;
+    }
+    reply(Done { ok: true, count })
+}
+
+fn discard_in(repo: &Repo, raws: &[String], section: Option<Section>) -> Result<usize> {
     let cfg = config();
     let entries = repo.status_entries(cfg.show_untracked)?;
     let holds = |e: &FileEntry| match section {
@@ -841,17 +1046,44 @@ fn discard(a: &Args) -> Result<Value> {
         };
         done.with_context(|| format!("discarding {}", entry.path.display()))?;
     }
-    reply(Done {
-        ok: true,
-        count: targets.len(),
-    })
+    Ok(targets.len())
 }
 
 fn commit(a: &Args) -> Result<Value> {
-    let repo = a.repo()?;
     let message = a.positional.first().context("commit: no message")?;
+    if a.flag("multi") {
+        return commit_staged_everywhere(a, message);
+    }
+    let repo = a.repo()?;
     let all = repo.commit(message, config().show_untracked)?;
     Ok(json!({ "ok": true, "all": all, "summary": repo.last_commit_summary() }))
+}
+
+/// A list of several repos commits what's staged, in each repo that has
+/// something staged; never "everything", which in many repos at once is
+/// more than anyone looking at one list means.
+fn commit_staged_everywhere(a: &Args, message: &str) -> Result<Value> {
+    let folder = Folder::of(a)?;
+    let mut summaries = Vec::new();
+    for i in 0..folder.repos.len() {
+        let repo = folder.repo(i);
+        if repo.staged_count()? == 0 {
+            continue;
+        }
+        repo.commit(message, config().show_untracked)
+            .with_context(|| format!("committing in {}", folder.repos[i].display()))?;
+        summaries.push(format!(
+            "{}: {}",
+            folder.repos[i].display(),
+            repo.last_commit_summary().unwrap_or_default()
+        ));
+    }
+    if summaries.is_empty() {
+        bail!(
+            "nothing is staged: stage files first (with several repositories, only what's staged is committed)"
+        );
+    }
+    Ok(json!({ "ok": true, "all": false, "summary": summaries.join("; ") }))
 }
 
 /// One side of a file, for the diff pane's preview (see [`crate::appfile`]).

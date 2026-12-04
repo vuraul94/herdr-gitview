@@ -16,6 +16,7 @@ import { h_flex, v_flex, TextView } from "gpui-base";
 import { appHome } from "herdr";
 import * as fs from "fs/promises";
 import { gv, onArgs } from "./engine.js";
+import { viewTarget } from "./model.js";
 import { pill } from "./chrome.js";
 
 const KINDS = {
@@ -61,7 +62,8 @@ function reason(r) {
 // (`--unless` its hash), that comes back as it is.
 async function fetchSide(v, path, side, want, had) {
   const unless = had?.hash ? ["--unless", had.hash] : [];
-  const r = await gv(["file", "--repo", v.root, "--root", "--path", path, "--side", side, "--out", `${appHome()}/${CACHE}`, ...unless, ...onArgs(v.on)]);
+  const root = viewTarget(v).root;
+  const r = await gv(["file", "--repo", root, "--root", "--path", path, "--side", side, "--out", `${appHome()}/${CACHE}`, ...unless, ...onArgs(v.on)]);
   if (r.same) return had;
   if (r.kind !== want) throw new Error(`preview: ${reason(r)}`);
   if (want === "image") r.src = r.path.startsWith(`${appHome()}/`) ? r.path.slice(appHome().length + 1) : r.path;
@@ -76,7 +78,8 @@ export async function loadPreview(v, had = null) {
   const kind = previewKind(v);
   const { side, before, deleted } = sidesOf(v, kind);
   if (!side) throw new Error("preview: no side to show");
-  const path = deleted ? v.orig ?? v.path : v.path;
+  const t = viewTarget(v);
+  const path = deleted ? t.orig ?? t.path : t.path;
   if (kind !== "image") {
     const r = await fetchSide(v, path, side, "text", had?.textReply);
     return { kind, text: r.text, textReply: r, deleted: Boolean(deleted), side, same: r === had?.textReply };
@@ -85,7 +88,7 @@ export async function loadPreview(v, had = null) {
   let old = null;
   if (before) {
     try {
-      old = await fetchSide(v, v.orig ?? v.path, before, "image", had?.before);
+      old = await fetchSide(v, t.orig ?? t.path, before, "image", had?.before);
     } catch {
       old = null; // no before (new on that side): after only
     }

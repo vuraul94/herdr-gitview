@@ -28,6 +28,7 @@ import { liveEditor, setEditor, socketFor } from "./editors.js";
 import { gv, message, onArgs } from "./engine.js";
 import { setHandoff, viewIn } from "./shared.js";
 import { diffPane, takePlace } from "./layout.js";
+import { viewTarget } from "./model.js";
 
 // Terminals shown in the layout's blocks (an nvim panel, say).
 function layoutTerminals(node, out = []) {
@@ -76,13 +77,15 @@ export const editorLabel = (root, on) => editors.get(editorKey(root, on))?.edito
 // comes back when nvim's pane goes).
 export async function openNvim(o) {
   try {
-    const args = ["nvim", "--repo", o.root, "--root", "--path", o.path, "--line", String(o.line || 1)];
+    // In a list of several repos, the file is in its own repo.
+    const { root, path } = o.view ? viewTarget(o.view) : o;
+    const args = ["nvim", "--repo", root, "--root", "--path", path, "--line", String(o.line || 1)];
     if (o.tab) args.push("--tab", o.tab);
     if (o.space) args.push("--space", o.space);
     if (!o.on) args.push("--shown", layoutTerminals(layout()).join(","));
     const r = await gv([...args, ...onArgs(o.on)]);
     const pane = diffPane(o.tab);
-    event("nvim", { opened: r.terminal ?? null, path: o.path });
+    event("nvim", { opened: r.terminal ?? null, path });
     if (r.terminal === "herdr-nvim") {
       if (o.closeDiff && o.view && o.tab) {
         const v = o.view;
@@ -95,12 +98,12 @@ export async function openNvim(o) {
       run("pane.focus", { terminal: r.terminal });
       return r.terminal;
     }
-    const { editor, error } = await editorFor(o.root, o.on);
+    const { editor, error } = await editorFor(root, o.on);
     if (!editor) {
       notify({ title: "gitview", body: error ?? "No editor found", level: "error" });
       return null;
     }
-    const file = `${o.root}/${o.path}`;
+    const file = `${root}/${path}`;
     if (editor.kind === "system") {
       const opened = await exec(editor.argv[0], [...editor.argv.slice(1), file]);
       if (opened.code !== 0) throw new Error(`${editor.name}: ${(opened.stderr || `exit ${opened.code}`).trim()}`);
@@ -131,7 +134,7 @@ export async function openNvim(o) {
     if (o.tab) setEditor(o.tab, { kind: editor.kind, name: editor.name, bin: editor.argv[0], sock, file, terminal: null, at: Date.now(), before: [...before] });
     if (pane) run("pane.focus", { pane: pane.pane });
     const had = new Set(panes().map((p) => p.pane));
-    run("terminal.open", { argv: [...editor.argv, ...listen, ...line, file], folder: o.root, place: "right" });
+    run("terminal.open", { argv: [...editor.argv, ...listen, ...line, file], folder: root, place: "right" });
     if (replace) await takePlace(pane.pane, (p) => p.tab === o.tab && p.terminal && !had.has(p.pane), () => run("pane.close", { pane: pane.pane }), o.cx);
     // Its terminal, once listed (the list's looks find it too, when this copy
     // went with the diff pane).

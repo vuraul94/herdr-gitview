@@ -250,7 +250,7 @@ export default class GitList extends View {
       return answer(tab, a.seq, row ? null : a.op === "next" ? "last file" : "first file");
     }
     if (!["stage", "unstage", "discard"].includes(a.op) || !v || v.commit) return answer(tab, a.seq);
-    this.act([a.op, "--section", v.section, "--", v.path], { root: v.root, on: v.on }, cx, { tab, seq: a.seq });
+    this.act([a.op, "--section", v.section, "--", v.path], { root: v.root, on: v.on, multi: v.multi }, cx, { tab, seq: a.seq });
     if (a.op === "discard") this.confirmClosing(); // the pane's confirm
   }
 
@@ -533,7 +533,7 @@ export default class GitList extends View {
         const sub = this.noSubmodules.has(ctx.key) ? ["--ignore-submodules"] : [];
         // A poll of a repo it knows: its root, not looked up again (--root).
         const root = poll && this.loadedKey === ctx.key ? old?.where.root : null;
-        const repo = root ? ["--repo", root, "--root"] : ["--repo", ctx.cwd];
+        const repo = root ? ["--repo", root, "--root", ...(old.where.multi ? ["--multi"] : [])] : ["--repo", ctx.cwd];
         status = await gv(["status", ...repo, "--scope", this.scope, ...known, ...sub, ...onArgs(ctx.on)]);
       } catch (e) {
         if (current() && ctx.key === this.ctx.key) {
@@ -553,7 +553,7 @@ export default class GitList extends View {
       if (status.ignore_submodules) this.noSubmodules.add(JSON.stringify([status.root, ctx.on ?? null, this.scope]));
       // The key by repo from now on (the same list for this folder).
       ctx.key = this.ctx.key = JSON.stringify([status.root, ctx.on ?? null, this.scope]);
-      const where = { root: status.root, on: ctx.on ?? null, base: status.base ?? null };
+      const where = { root: status.root, on: ctx.on ?? null, base: status.base ?? null, multi: Boolean(status.multi) };
       const same = old && old.where.root === where.root && old.where.on === where.on && old.status.scope === status.scope;
       if (same) old.update(status, where);
       else {
@@ -819,7 +819,7 @@ export default class GitList extends View {
     this.loads.run(cx, args[0], async (cx) => {
       try {
         // (Another git briefly holding the index: the engine tries again.)
-        await gv([args[0], "--repo", where.root, "--root", ...onArgs(where.on), ...args.slice(1)]);
+        await gv([args[0], "--repo", where.root, "--root", ...(where.multi ? ["--multi"] : []), ...onArgs(where.on), ...args.slice(1)]);
       } catch (e) {
         event("list", { opFailed: args[0], error: message(e) });
         notify({ title: "gitview", body: message(e), level: "error" });
@@ -856,7 +856,7 @@ export default class GitList extends View {
     this.ownOp = { at: started + 60000, paths: [] }; // its index and refs writes
     this.loads.run(cx, "commit", async (cx) => {
       try {
-        const r = await gv(["commit", "--repo", work.where.root, "--root", ...onArgs(work.where.on), "--", text]);
+        const r = await gv(["commit", "--repo", work.where.root, "--root", ...(work.where.multi ? ["--multi"] : []), ...onArgs(work.where.on), "--", text]);
         this.commitInput.set_value("");
         this.focusHere(cx);
         notify({ title: "Committed", body: r.summary ?? text, level: "success" });

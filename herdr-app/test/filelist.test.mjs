@@ -77,3 +77,35 @@ test("line totals count a file in both sections twice and skip binary files", as
   assert.deepEqual(lineTotals([{ id: "changes", files: [{ path: "x.bin" }] }]), { add: 0, del: 0 });
   assert.deepEqual(lineTotals(undefined), { add: 0, del: 0 });
 });
+
+import { viewTarget, viewOf, entryOf } from "../mods/gitview/model.js";
+
+test("a file of a list of several repos is diffed and opened through its own repo", () => {
+  const file = { path: "apps/web/src/a.js", orig: null, kind: "modified", letter: "M", repo: "apps/web" };
+  const entry = entryOf({ file, section: { id: "changes", cached: false } });
+  const view = viewOf(entry, { root: "/work", on: null, multi: true });
+  assert.equal(view.path, "apps/web/src/a.js"); // as the list names it
+  assert.equal(view.multi, true);
+  assert.deepEqual(viewTarget(view), { root: "/work/apps/web", path: "src/a.js", orig: null });
+  const one = viewOf(entryOf({ file: { path: "a.js", kind: "modified" }, section: { id: "changes" } }), { root: "/r" });
+  assert.deepEqual(viewTarget(one), { root: "/r", path: "a.js", orig: null });
+});
+
+import { listRows } from "../mods/gitview/model.js";
+
+test("a list of several repos shows each repo as a folder row that folds", () => {
+  const file = (repo, rest) => ({ path: `${repo}/${rest}`, repo, kind: "modified", letter: "M" });
+  const status = {
+    multi: true,
+    repos: [{ path: "api", branch: "main" }, { path: "web", branch: "dev" }],
+    sections: [{ id: "changes", title: "Changes", files: [file("web", "x.js"), file("api", "src/a.rs"), file("api", "b.rs")] }],
+  };
+  const flat = listRows(status).map((r) => `${r.kind}:${r.depth ?? ""}:${r.path ?? r.file?.path ?? ""}`);
+  assert.deepEqual(flat, ["header::", "dir:0:api/", "file:1:api/b.rs", "file:1:api/src/a.rs", "dir:0:web/", "file:1:web/x.js"]);
+  const tree = listRows(status, { tree: true }).map((r) => `${r.kind}:${r.depth ?? ""}:${r.path ?? r.file?.path ?? ""}`);
+  assert.deepEqual(tree, ["header::", "dir:0:api/", "dir:1:api/src/", "file:2:api/src/a.rs", "file:1:api/b.rs", "dir:0:web/", "file:1:web/x.js"]);
+  const [, api] = listRows(status);
+  assert.equal(api.branch, "main");
+  const folded = listRows(status, { collapsed: new Set(["d:changes:api/"]) }).filter((r) => r.kind !== "header");
+  assert.deepEqual(folded.map((r) => r.path ?? r.file.path), ["api/", "web/", "web/x.js"]);
+});

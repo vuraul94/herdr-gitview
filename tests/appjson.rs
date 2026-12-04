@@ -805,3 +805,113 @@ fn a_worktree_symlink_to_an_outside_file_is_not_dereferenced() {
     }
     let _ = std::fs::remove_file(&outside);
 }
+
+// ---- a folder of repos --------------------------------------------------------
+
+/// A folder that is no repo, holding `api` and `apps/web` (each with one
+/// commit) and a `node_modules/dep` repo that must not be listed.
+fn folder_of_repos(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gitview-multi-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for rel in ["api", "apps/web", "node_modules/dep"] {
+        let repo = dir.join(rel);
+        std::fs::create_dir_all(&repo).unwrap();
+        common::git(&repo, &["init", "-q", "-b", "main"]);
+        write(&repo, "a.txt", "one\n");
+        common::git(&repo, &["add", "."]);
+        common::git(&repo, &["commit", "-q", "-m", "base"]);
+    }
+    dir.canonicalize().unwrap()
+}
+
+#[test]
+fn a_folder_that_is_no_repo_lists_the_changes_of_the_repos_below_it() {
+    let dir = folder_of_repos("status");
+    write(&dir, "api/a.txt", "one\ntwo\n");
+    write(&dir, "apps/web/new.txt", "fresh\n");
+    write(&dir, "node_modules/dep/a.txt", "changed\n");
+    let status = gv(&dir, &["status"]);
+    assert_eq!(status["multi"], true);
+    assert_eq!(status["scope"], "worktree");
+    assert_eq!(status["root"], dir.display().to_string());
+    assert_eq!(
+        section(&status, "changes"),
+        ["api/a.txt", "apps/web/new.txt"]
+    );
+    let file = &status["sections"][0]["files"][0];
+    assert_eq!(file["repo"], "api");
+    assert_eq!(file["root"], dir.join("api").display().to_string());
+    // The branch scope the app may ask for has no base per repo: worktree.
+    let status = gv(&dir, &["status", "--scope", "branch", "--root", "--multi"]);
+    assert_eq!(status["scope"], "worktree");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_folder_that_is_no_repo_and_holds_none_is_still_an_error() {
+    let dir = std::env::temp_dir().join(format!("gitview-multi-none-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let err = gv_err(&dir, &["status"]);
+    assert!(err.contains("not inside a git repository"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stage_unstage_discard_and_commit_reach_the_repo_of_each_path() {
+    let dir = folder_of_repos("ops");
+    write(&dir, "api/a.txt", "one\ntwo\n");
+    write(&dir, "apps/web/a.txt", "one\nweb\n");
+    let multi = ["--root", "--multi"];
+    let with = |op: &str, tail: &[&str]| {
+        let mut args = vec![op];
+        args.extend(multi);
+        args.extend(tail);
+        args.to_vec()
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+    };
+    let run = |op: &str, tail: &[&str]| {
+        let args = with(op, tail);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        gv(&dir, &refs)
+    };
+    // A file of one repo; a folder above both repos covers both.
+    assert_eq!(run("stage", &["--", "api/a.txt"])["count"], 1);
+    let status = gv(&dir, &["status"]);
+    assert_eq!(section(&status, "staged"), ["api/a.txt"]);
+    assert_eq!(section(&status, "changes"), ["apps/web/a.txt"]);
+    assert_eq!(run("stage", &["--", "apps/"])["count"], 1);
+    assert_eq!(run("unstage", &["--", "."])["count"], 2);
+    assert_eq!(run("stage", &["--", "apps/web/a.txt"])["count"], 1);
+    // Only what's staged is committed, in the repo that has it.
+    let done = run("commit", &["--", "web only"]);
+    assert_eq!(done["all"], false);
+    assert!(
+        done["summary"].as_str().unwrap().contains("apps/web:"),
+        "{done}"
+    );
+    let status = gv(&dir, &["status"]);
+    assert_eq!(section(&status, "changes"), ["api/a.txt"]);
+    // Nothing staged: an error, and nothing committed.
+    let args = with("commit", &["--", "again"]);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let err = gv_err(&dir, &refs);
+    assert!(err.contains("nothing is staged"), "{err}");
+    assert_eq!(run("discard", &["--", "api/a.txt"])["count"], 1);
+    assert!(section(&gv(&dir, &["status"]), "changes").is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_of_a_nested_repo_has_its_diff_through_that_repo() {
+    let dir = folder_of_repos("diff");
+    write(&dir, "api/a.txt", "one\ntwo\n");
+    let api = dir.join("api");
+    let diff = gv(
+        &api,
+        &["diff", "--root", "--path", "a.txt", "--kind", "modified"],
+    );
+    assert_eq!(diff["rows"][1]["m"], "+two");
+    let _ = std::fs::remove_dir_all(&dir);
+}

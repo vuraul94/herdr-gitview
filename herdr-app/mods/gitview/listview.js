@@ -67,7 +67,8 @@ export function renderRow(row, ctx) {
     return base
       .child(icon(`chevron-${row.collapsed ? "right" : "down"}`, 12, t.dim))
       .child(icon("folder", 14, t.muted))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(row.name))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).when(row.repo, (e) => e.font_semibold()).child(row.name))
+      .when(Boolean(row.branch) && !tools, (e) => e.child(div().flex_none().px(5).rounded(8).bg(t.raised).text_size(10.5).text_color(t.muted).child(row.branch)))
       .when(!tools, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(String(row.count))))
       .when(tools, (e) => e.child(actions(t, row, " folder", ctx)));
   }
@@ -75,7 +76,7 @@ export function renderRow(row, ctx) {
   return base
     .when(ctx.tree, (e) => e.child(div().w(12).flex_none()))
     .child(letter(t, f.letter))
-    .child(pathLabel(t, f.path, { folder: !ctx.tree }))
+    .child(pathLabel(t, f.repo ? f.path.slice(f.repo.length + 1) : f.path, { folder: !ctx.tree }))
     .when(Boolean(ctx.inNvim?.(row)), (e) => e.child(div().flex_none().px(5).rounded(5).border_1().border_color(t.border).text_size(10).text_color(t.muted).child("in nvim")))
     .when(!tools, (e) => e.children(lineCounts(t, f.add, f.del)))
     .when(tools, (e) => e.child(actions(t, row, "", ctx)));

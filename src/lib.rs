@@ -17,6 +17,7 @@ pub mod keymap;
 pub mod layout;
 pub mod list;
 pub mod logx;
+pub mod nested;
 pub mod nvim;
 pub mod orchestrate;
 pub mod popup;

@@ -13,6 +13,10 @@ export function listRows(status, { tree = false, collapsed = new Set() } = {}) {
   const out = [];
   for (const section of status?.sections ?? []) {
     if (section.title) out.push({ kind: "header", key: `h:${section.id}`, section });
+    if (status.multi) {
+      emitRepos(status, section, tree, collapsed, out);
+      continue;
+    }
     if (!tree) {
       for (const file of section.files) out.push({ kind: "file", key: `${section.id}:${file.path}`, section, file, depth: 0 });
       continue;
@@ -28,10 +32,33 @@ export function fileOrder(status, tree) {
   return listRows(status, { tree }).filter((r) => r.kind === "file");
 }
 
-function build(files) {
+// A list of several repos: each repo is a folder row (`repo: true`, named by
+// its folder, with its branch) that folds, and its files under it.
+function emitRepos(status, section, tree, collapsed, out) {
+  const byRepo = new Map();
+  for (const file of section.files) {
+    const repo = file.repo ?? "";
+    if (!byRepo.has(repo)) byRepo.set(repo, []);
+    byRepo.get(repo).push(file);
+  }
+  const branches = new Map((status.repos ?? []).map((r) => [r.path, r.branch ?? null]));
+  for (const [repo, files] of [...byRepo.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const path = `${repo}/`;
+    const key = `d:${section.id}:${path}`;
+    const folded = collapsed.has(key);
+    out.push({ kind: "dir", key, section, path, name: repo, depth: 0, collapsed: folded, count: files.length, repo: true, branch: branches.get(repo) ?? null });
+    if (folded) continue;
+    if (tree) emit(build(files, repo.length + 1), section, 1, path, collapsed, out);
+    else for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path))) out.push({ kind: "file", key: `${section.id}:${file.path}`, section, file, depth: 1 });
+  }
+}
+
+// `strip`: characters of each path left out (a repo's folder, in a list of
+// several repos).
+function build(files, strip = 0) {
   const root = { dirs: new Map(), files: [] };
   for (const file of files) {
-    const parts = file.path.split("/");
+    const parts = file.path.slice(strip).split("/");
     let node = root;
     for (const dir of parts.slice(0, -1)) {
       if (!node.dirs.has(dir)) node.dirs.set(dir, { dirs: new Map(), files: [] });
@@ -109,6 +136,7 @@ export function entryOf({ file, section }) {
     cached: Boolean(section.cached),
     section: section.id,
     rev: file.rev ?? null,
+    repo: file.repo ?? null,
   };
 }
 
@@ -119,6 +147,7 @@ export function viewOf(entry, where) {
   return {
     root: where.root,
     on: where.on ?? null,
+    multi: Boolean(where.multi),
     base: entry.section === "branch" ? where.base ?? null : null,
     commit: where.commit ?? null,
     short: where.short ?? null,
@@ -135,13 +164,24 @@ export const sameFile = (a, b) =>
 // counts, kind, side, scope) unchanged too.
 export const sameShown = (a, b) => sameFile(a, b) && ["rev", "add", "del", "kind", "letter", "cached", "scope"].every((k) => a[k] === b[k]);
 
+// Where a file of a list of several repos really is, for the engine: that
+// list's root is a folder over the repos and a file's `path` starts with
+// its repo's folder (`view.repo`); the engine wants the repo and the path
+// inside it. For one repo's list, the view as it is.
+export function viewTarget(view) {
+  if (!view.repo) return { root: view.root, path: view.path, orig: view.orig ?? null };
+  const inside = (p) => (p ? p.slice(view.repo.length + 1) : null);
+  return { root: `${view.root.replace(/\/$/, "")}/${view.repo}`, path: inside(view.path), orig: inside(view.orig) };
+}
+
 // `herdr-gitview json diff` arguments for a view.
 // `unless`: the hash of the rows shown now (the reply is {same} when they'd
 // be the same).
 export function diffArgs(view, { dark, unfold, unless = null }) {
   // `--root`: view.root is a status's root (the engine skips looking it up).
-  const args = ["diff", "--repo", view.root, "--root", "--path", view.path, "--kind", view.kind, "--theme", dark ? "dark" : "light"];
-  if (view.orig) args.push("--orig", view.orig);
+  const t = viewTarget(view);
+  const args = ["diff", "--repo", t.root, "--root", "--path", t.path, "--kind", view.kind, "--theme", dark ? "dark" : "light"];
+  if (t.orig) args.push("--orig", t.orig);
   if (view.cached) args.push("--cached");
   if (view.base) args.push("--merge-base", view.base.merge_base, "--base", view.base.label);
   if (view.commit) args.push("--commit", view.commit);
